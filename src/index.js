@@ -8254,7 +8254,10 @@ async function handleGeocode(env, request, url) {
   const key = new Request('https://geocode.cache.invalid/?q=' + encodeURIComponent(q.toLowerCase()));
   const hit = await caches.default.match(key);
   if (hit) return hit;
-  if (!(await rlHit(env, 'ratelimit:geocode:all', 1, 1, false)).ok) return textError(429, 'busy, try again soon');
+  // [2026-12-01 | map-block] changed: the 1 a second slot no longer fails closed (a rate-table hiccup showed as "busy" every time) and waits one second for the slot once before giving up
+  let slot = await rlHit(env, 'ratelimit:geocode:all', 1, 1);
+  if (!slot.ok) { await new Promise((r) => setTimeout(r, 1100)); slot = await rlHit(env, 'ratelimit:geocode:all', 1, 1); }
+  if (!slot.ok) return textError(429, 'busy, try again soon');
   let res;
   try {
     res = await fetch('https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&q=' + encodeURIComponent(q), {
@@ -8262,7 +8265,9 @@ async function handleGeocode(env, request, url) {
       redirect: 'error', signal: AbortSignal.timeout(5000)
     });
   } catch (e) { return textError(502, 'search failed'); }
-  if (res.status === 429 || res.status === 403) { try { await res.body?.cancel(); } catch (e) {} return textError(429, 'busy, try again soon'); }
+  // [2026-12-01 | map-block] changed: only a real 429 is "busy"; a 403 (upstream refused us) is a failure the app words differently
+  if (res.status === 429) { try { await res.body?.cancel(); } catch (e) {} return textError(429, 'busy, try again soon'); }
+  if (res.status === 403) { try { await res.body?.cancel(); } catch (e) {} return textError(502, 'search refused'); }
   if (!res.ok) { try { await res.body?.cancel(); } catch (e) {} return textError(502, 'search failed'); }
   let rows;
   try { rows = await res.json(); } catch (e) { return textError(502, 'search failed'); }
