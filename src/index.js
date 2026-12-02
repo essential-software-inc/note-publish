@@ -661,13 +661,19 @@ async function resolveAuthorParam(env, param) {
 // Returns { sub, email } or null; never throws.
 async function verifyGoogleIdToken(env, idToken) {
   if (typeof idToken !== 'string' || !idToken) return null;
-  let resp;
-  try {
-    resp = await fetch('https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(idToken));
-  } catch (e) { return null; }
-  if (!resp.ok) return null;
-  let payload;
-  try { payload = await resp.json(); } catch (e) { return null; }
+  // A hiccup on Google's side (timeout, network error, 429, 5xx) is not a bad token: it is retried, and if it never clears the
+  // caller gets { unavailable: true } (-> 503, which the app retries) instead of null (-> 401, "invalid token").
+  let resp = null, payload = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt) await new Promise(r => setTimeout(r, attempt * 300));
+    try {
+      resp = await fetch('https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(idToken), { signal: AbortSignal.timeout(4000) });
+    } catch (e) { resp = null; continue; }
+    if (resp.status === 429 || resp.status >= 500) { resp = null; continue; }
+    if (!resp.ok) return null; // 400: Google says the token is invalid or expired
+    try { payload = await resp.json(); break; } catch (e) { resp = null; continue; }
+  }
+  if (!resp) return { unavailable: true };
   if (!payload || !payload.sub) return null;
   const allowed = (env.GOOGLE_CLIENT_IDS || '').split(',').map(s => s.trim()).filter(Boolean);
   // Misconfiguration (the secret was never set) should fail closed, not
@@ -1155,10 +1161,16 @@ async function requireSession(env, request) {
   return info ? info.sub : null;
 }
 
+// One retry after a short pause for a transient KV failure (rate limit or a brief outage); a second failure still throws.
+async function kvRetry(fn) {
+  try { return await fn(); }
+  catch (e) { await new Promise(r => setTimeout(r, 1100)); return await fn(); }
+}
 async function handleGoogleAuth(env, request) {
   let body;
   try { body = await request.json(); } catch (e) { return textError(400, 'invalid JSON body'); }
   const identity = await verifyGoogleIdToken(env, body && body.idToken);
+  if (identity && identity.unavailable) return textError(503, 'Google verification unavailable, try again');
   if (!identity) return textError(401, 'invalid Google idToken');
   let user = await getUser(env, identity.sub);
   if (user && user.suspended) return textError(403, 'this account is suspended');
@@ -1180,9 +1192,9 @@ async function handleGoogleAuth(env, request) {
   user.lastSignInAt = now;
   // [2026-11-01 02:24 | verified-names] remembered at every sign-in; the reserved-name check reads it.
   user.emailVerified = identity.emailVerified === true;
-  await putUser(env, identity.sub, user);
+  await kvRetry(() => putUser(env, identity.sub, user)); // KV allows one write per second per key, so a quick second tap used to 500 here
   if (deletionCancelled) await syncReferralAccountState(env, identity.sub, !!user.suspended);
-  const sessionToken = await createSession(env, identity.sub);
+  const sessionToken = await kvRetry(() => createSession(env, identity.sub));
   await presenceSwitch(env, presenceDeviceId(body), identity.sub, true);
   // Every account gets its invite code at sign-in, not the first time it opens an ad screen (the admin lists show it for all of them).
   try { await referralCodeFor(env, identity.sub); } catch (e) { console.log('invite code failed: ' + (e && e.message)); }
