@@ -38,16 +38,27 @@ database_name = "note-publish-ads"
 database_id = "1926459f-558e-4bd5-9a9f-bef271775dc8"
 
 [triggers]
-crons = ["0 3 * * *"]
+crons = ["*/15 * * * *"] # every 15 min: purge queue + verification sweep; pruning is hourly, charts + referral backfill daily (03:00 UTC)
 
 [observability]
 enabled = true
 
 [observability.logs]
 enabled = true
-head_sampling_rate = 1
+# [2026-12-08 05:20 | scale] was 1 (every request logged): at millions of users that is a large log bill. Raise it while debugging.
+head_sampling_rate = 0.05
 invocation_logs = true
 
 [observability.traces]
 enabled = false
 head_sampling_rate = 1
+
+# Ad serving: rate limits, hourly view slots and single-use view tokens live in this Durable Object instead of D1.
+# Without this binding the Worker falls back to the old D1 code.
+[[durable_objects.bindings]]
+name = "AD_GATE"
+class_name = "AdGate"
+
+[[migrations]]
+tag = "ad-gate-v1"
+new_sqlite_classes = ["AdGate"]
