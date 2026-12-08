@@ -6304,7 +6304,20 @@ async function verifiedBand(env, slug, meta) {
 // is served, so it covers every page already published, and nothing stored changes (so no published note looks edited). Without
 // scripts the canvas is never hidden, and a timer shows it anyway if something stalls. The app's viewer also listens for the
 // message to drop its own spinner.
-const HOLD_HEAD = '<style id="nb-hold">html.nb-hold .cv-canvas{visibility:hidden}</style><script>document.documentElement.classList.add("nb-hold")</script>';
+// [2026-12-08 | desktop-fit] Published pages in a desktop browser (760px and wider; the app's viewer and phones are narrower, so untouched). Added when the page is served, so pages published earlier get it too, with no re-publish.
+// Mobile view: the centred 640px column gets a soft edge so it reads as a page and not a strip, and a fixed Scroll to top button sits at the column's corner instead of the window's. Desktop view: the 900px canvas was set
+// inside the 640px column and spilled off to the right; it is now centred, and shrinks to a narrower window instead of scrolling sideways. The selectors are heavier than the page's own so order in the head doesn't matter.
+const DESKTOP_FIT_CSS = '@media (min-width:760px){'
+  + 'html body.cv-page:not(.cv-force-desktop){box-shadow:0 0 0 1px rgba(0,0,0,.07),0 12px 48px rgba(0,0,0,.14)}'
+  + 'html body.cv-page.cv-bg-dark:not(.cv-force-desktop){box-shadow:0 0 0 1px rgba(255,255,255,.14),0 12px 48px rgba(0,0,0,.45)}'
+  + 'html body.cv-page.cv-force-desktop{max-width:none}'
+  + 'html body.cv-page.cv-force-desktop .cv-canvas{width:min(900px,100%);margin-left:auto;margin-right:auto}'
+  + 'html body.cv-page:not(.cv-force-desktop) .blk[data-type="totop"].nb-tt-fixed[data-tt-p$="r"]{right:max(calc(var(--tt-g,24px) + env(safe-area-inset-right,0px)),calc((100vw - 640px) / 2 + var(--tt-g,24px)))!important}'
+  + 'html body.cv-page:not(.cv-force-desktop) .blk[data-type="totop"].nb-tt-fixed[data-tt-p$="l"]{left:max(calc(var(--tt-g,24px) + env(safe-area-inset-left,0px)),calc((100vw - 640px) / 2 + var(--tt-g,24px)))!important}'
+  + 'html body.cv-page.cv-force-desktop .blk[data-type="totop"].nb-tt-fixed[data-tt-p$="r"]{right:max(calc(var(--tt-g,24px) + env(safe-area-inset-right,0px)),calc((100vw - 900px) / 2 + var(--tt-g,24px)))!important}'
+  + 'html body.cv-page.cv-force-desktop .blk[data-type="totop"].nb-tt-fixed[data-tt-p$="l"]{left:max(calc(var(--tt-g,24px) + env(safe-area-inset-left,0px)),calc((100vw - 900px) / 2 + var(--tt-g,24px)))!important}'
+  + '}';
+const HOLD_HEAD = '<style id="nb-hold">html.nb-hold .cv-canvas{visibility:hidden}</style><style id="nb-desktop-fit">' + DESKTOP_FIT_CSS + '</style><script>document.documentElement.classList.add("nb-hold")</script>';
 // [2026-11-02 23:13 | page-nav] Runs in the served page, only when it sits in a frame (the app's viewer). Tells the app it is ready, shows the chevrons when the app answers (nb-nav: prev/next true or false),
 // and passes taps up (nb-nav-go prev/next, nb-verified-tap). Only a message from the parent window is believed. Outside a frame it does nothing, so a browser never sees the chevrons.
 // [2026-11-03 01:17 | discoverable-setting] changed: also listens for nb-view-token from the app (a fresh view token for a page that was opened with one) and swaps it into the page's own address with history.replaceState, so the page's later calls (likes, comments, polls) carry the new token in the Referer. A page opened without ?t= ignores it.
