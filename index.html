@@ -1062,7 +1062,7 @@ function growth(){
   var buyers=Math.max(2,Math.round(us.length*.38)),again=Math.max(1,Math.round(buyers*.42)),pro=Math.max(1,Math.round(buyers*.45)),vw=Math.max(1,Math.round(buyers*.6)),ps=Math.max(1,Math.round(buyers*.3));
   function mk(back){var d=new Date(Date.UTC(new Date(N).getUTCFullYear(),new Date(N).getUTCMonth()-back,1));return d.toISOString().slice(0,7)}
   var m0=Math.round(pro*4.99*100)/100+vw*3.1+ps*2.7,months=[0,1,2].map(function(b){var f=[1,.7,.35][b],p=Math.round(pro*f),v=Math.round(vw*f*1.6),s=Math.round(ps*f*1.4),usd=Math.round((p*4.99+v*3.1+s*2.7)*100)/100;
-    return{month:mk(b),usd:usd,purchases:p+v+s,unpriced:b===2?4:0,kinds:{pro:{purchases:p,usd:Math.round(p*4.99*100)/100},ad_views:{purchases:v,usd:Math.round(v*3.1*100)/100},page_space:{purchases:s,usd:Math.round(s*2.7*100)/100}}}});
+    return{month:mk(b),usd:usd,purchases:p+v+s,unpriced:b===2?4:0,kinds:{pro:{purchases:p,usd:Math.round(p*4.99*100)/100},ad_views:{purchases:v,usd:Math.round(v*3.1*100)/100},page_space:{purchases:s,usd:Math.round(s*8.99*100)/100}}}});
   var total=months.reduce(function(a,m){return a+m.usd},0),pc=months.reduce(function(a,m){return a+m.purchases},0);
   // [2026-12-11 | arr-run-rate] the worker's arr block: money paid in the last 30, 90 and 365 days stretched to a year (a run rate, not a subscription total).
   var dd=60,a30=months[0].usd;function pace(u,w){return u/Math.min(w,dd)*365}
