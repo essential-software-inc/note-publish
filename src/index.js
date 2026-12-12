@@ -11889,6 +11889,13 @@ main{position:relative;z-index:1;max-width:720px;margin:0 auto;padding:2px 16px 
 
 .filters{gap:8px;overflow-x:auto;margin:0 -16px 10px;padding:4px 16px 6px;scrollbar-width:none}
 .filters:not([hidden]){display:flex}
+/* [2026-12-11 | sticky-header] added: the top of Reports, Ads, Audit and the Overview directory (.phead: title and subtitle, search, filter rows) is one sticky block. It follows the scroll one to one: going down it slides up by --o until only the filter rows (.keep) are left under the bar, going up it slides back down the same way, so the header is revealed gradually. .pc parts fade with --pc (gently at first: 1 - progress squared). The block keeps its height, so the list below never shifts. */
+.phead{position:sticky;top:calc(env(safe-area-inset-top,0px) + 57px);z-index:5;margin:0 -16px;padding:0 16px;transform:translateY(calc(var(--o,0px) * -1));will-change:transform}
+.phead.stuck{background:var(--bg)}
+.phead .pc{opacity:var(--pc,1)}
+/* [2026-12-11 | sticky-header] added: while a field in the header has focus (typing in the search box) the header is held fully open, so the list re-rendering under it cannot make it twitch; .snap eases that opening and the release */
+.phead.snap{transition:transform .15s ease}
+.phead.snap .pc{transition:opacity .15s ease}
 .filters::-webkit-scrollbar{display:none}
 .filters,.qkeys,.recent{-webkit-mask-image:linear-gradient(90deg,transparent 0,#000 var(--fl,0px),#000 calc(100% - var(--fr,0px)),transparent 100%);mask-image:linear-gradient(90deg,transparent 0,#000 var(--fl,0px),#000 calc(100% - var(--fr,0px)),transparent 100%)}
 .sel{position:relative;flex:none}
@@ -12178,7 +12185,8 @@ ul.alert-md-list ul.alert-md-list ul.alert-md-list { list-style: square }
 .recip b{color:var(--text)}
 /* [2026-12-11 22:24 | empty-centre] added: an empty list message (No votes waiting, Nothing reserved yet) is soft grey text. [2026-12-11 22:30 | empty-centre] changed: centred and boxed looks were rejected; in the Community votes card the message now starts under the card title (42px tile + 14px gap = 56px), in line with the text above it. The Reserved addresses message stays at the left edge under its buttons. */
 .recip.none{color:var(--faint)}
-#vtlist.none{margin:0 0 2px 56px}
+#vtlist.none{margin:0 0 2px 56px;font-size:14px;color:var(--faint)}
+#vtlist.err{font-size:14px;color:var(--danger)}
 .recip.err{color:var(--danger)}
 .sel .pick.flag,.field.flag{border-color:var(--danger)}
 .sel .pick.inv{border-color:var(--danger);color:var(--danger)}
@@ -12282,12 +12290,15 @@ html:has(.sheet-back){overflow:hidden}
 .sheet .tile{margin-bottom:14px}
 .sheet h2{margin:0;font-size:24px;line-height:1.15;font-weight:750;letter-spacing:-.025em;word-break:break-word}
 .sheet-text{margin:8px 0 20px;color:var(--muted);white-space:pre-wrap;overflow-wrap:anywhere;font-size:15px}
-.adm-row{display:flex;align-items:center;gap:12px;padding:12px 0;border-top:1px solid var(--line)}
+.adm-row{display:flex;flex-direction:column;align-items:stretch;gap:8px;padding:12px 0;border-top:1px solid var(--line)}
 .adm-row:first-child{border-top:0}
 .adm-row.off{opacity:.55}
-.adm-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.adm-main{min-width:0;display:flex;flex-direction:column;gap:2px}
+.adm-main b,.adm-main small{overflow-wrap:anywhere}
 .adm-main small{color:var(--faint);font-size:12.5px}
 .adm-row .btn{flex:none}
+.adm-acts{display:flex;gap:8px;flex:none}
+.adm-acts .btn{flex:1}
 .sheet-field{display:block;margin:0 0 14px}
 .sheet-field span{display:block;margin:0 2px 6px;font-size:13px;font-weight:600;color:var(--muted)}
 .sheet-body{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain}
@@ -12355,7 +12366,7 @@ html:has(.sheet-back){overflow:hidden}
   </div></header>
 
   <main>
-    <div class="hero"><div class="brand"><span class="ico" data-i="bluebook"></span>Bluebook Admin</div><h1 id="ttl">Reports</h1><p id="sub"></p></div>
+    <div class="hero pc"><div class="brand"><span class="ico" data-i="bluebook"></span>Bluebook Admin</div><h1 id="ttl">Reports</h1><p id="sub"></p></div>
 
     <div id="p-overview" class="pnl">
       <div class="sec-t">Trends</div>
@@ -12393,13 +12404,14 @@ html:has(.sheet-back){overflow:hidden}
       <div id="ovstats"></div>
       <div class="fine" id="ovnote"></div>
       <div id="ovgrow"></div>
-      <div class="sec-t">Directory</div>
-      <div class="filters" id="ovseg">
+      <div class="phead">
+      <div class="sec-t pc">Directory</div>
+      <div class="filters pc" id="ovseg">
         <button type="button" class="key" data-v="users" aria-pressed="true"><span>Users</span></button>
         <button type="button" class="key" data-v="notes" aria-pressed="false"><span>Notes</span></button>
       </div>
-      <div class="search"><div class="field-wrap"><span class="ico" data-i="search"></span><input class="field" id="ovq" placeholder="Search by author ID" autocomplete="off" autocapitalize="off" spellcheck="false"></div></div>
-      <div class="filters" id="ovfil">
+      <div class="search pc"><div class="field-wrap"><span class="ico" data-i="search"></span><input class="field" id="ovq" placeholder="Search by author ID" autocomplete="off" autocapitalize="off" spellcheck="false"></div></div>
+      <div class="filters keep" id="ovfil">
         <span class="sel"><button type="button" class="pick" id="ovsort" aria-label="Sort" aria-haspopup="listbox" value="new">Newest first</button><span class="ico" data-i="chev"></span></span>
         <span class="sel"><button type="button" class="pick" id="ovfilter" aria-label="Show" aria-haspopup="listbox" value="">All users</button><span class="ico" data-i="chev"></span></span>
         <span class="sel" hidden><button type="button" class="pick" id="ovnsort" aria-label="Sort" aria-haspopup="listbox" value="new">Newest first</button><span class="ico" data-i="chev"></span></span>
@@ -12412,20 +12424,22 @@ html:has(.sheet-back){overflow:hidden}
       <div id="ovcbox" hidden></div>
       <div id="ovsbox" hidden></div>
       <div id="ovpbox" hidden></div>
+      </div>
       <div class="sec-t" id="ovcount"></div>
       <div id="ovlist" class="capbox"></div>
       <button class="btn block more" id="ovmore" hidden>Load more</button>
     </div>
 
     <div id="p-reports" class="pnl on">
-      <section class="queue" id="queue" hidden>
+      <div class="phead" data-hero>
+      <section class="queue pc" id="queue" hidden>
         <div class="queue-t"><span>Queue</span><span id="qn"></span></div>
         <div class="qbar" id="qbar"></div>
         <div class="qkeys" id="qkeys"></div>
       </section>
       <input type="hidden" id="freason" value="">
-      <div class="search"><div class="field-wrap"><span class="ico" data-i="search"></span><input class="field" id="fq" placeholder="Filter by slug or author ID" autocomplete="off" autocapitalize="off" spellcheck="false"></div></div>
-      <div class="filters">
+      <div class="search pc"><div class="field-wrap"><span class="ico" data-i="search"></span><input class="field" id="fq" placeholder="Filter by slug or author ID" autocomplete="off" autocapitalize="off" spellcheck="false"></div></div>
+      <div class="filters keep">
         <span class="sel"><button type="button" class="pick" id="fstatus" aria-label="Status" aria-haspopup="listbox" value="">Any status</button><span class="ico" data-i="chev"></span></span>
         <span class="sel"><button type="button" class="pick" id="fsort" aria-label="Sort" aria-haspopup="listbox" value="new">Default order</button><span class="ico" data-i="chev"></span></span>
         <span class="sel"><button type="button" class="pick" id="repper" aria-label="Time range" aria-expanded="false">Any time</button><span class="ico" data-i="chev"></span></span>
@@ -12433,6 +12447,7 @@ html:has(.sheet-back){overflow:hidden}
         <label class="pillck"><input type="checkbox" id="fdis"><span>Dismissed</span></label>
       </div>
       <div id="repbox" hidden></div>
+      </div>
       <div id="list"></div>
       <button class="btn block more" id="more" hidden>Load more</button>
     </div>
@@ -12448,23 +12463,27 @@ html:has(.sheet-back){overflow:hidden}
     </div>
 
     <div id="p-ads" class="pnl">
-      <div class="search"><div class="field-wrap"><span class="ico" data-i="search"></span><input class="field" id="adq" placeholder="Filter by slug or author ID" autocomplete="off" autocapitalize="off" spellcheck="false"></div></div>
-      <div class="filters">
+      <div class="phead" data-hero>
+      <div class="search pc"><div class="field-wrap"><span class="ico" data-i="search"></span><input class="field" id="adq" placeholder="Filter by slug or author ID" autocomplete="off" autocapitalize="off" spellcheck="false"></div></div>
+      <div class="filters keep">
         <span class="sel"><button type="button" class="pick" id="adst" aria-label="Ad status" aria-haspopup="listbox" value="">All ads</button><span class="ico" data-i="chev"></span></span>
         <span class="sel"><button type="button" class="pick" id="adkind" aria-label="Ad type" aria-haspopup="listbox" value="">Write &amp; Share</button><span class="ico" data-i="chev"></span></span>
         <span class="sel"><button type="button" class="pick" id="adsort" aria-label="Sort" aria-haspopup="listbox" value="new">Newest first</button><span class="ico" data-i="chev"></span></span>
         <span class="sel"><button type="button" class="pick" id="adper" aria-label="Time range" aria-expanded="false">Any time</button><span class="ico" data-i="chev"></span></span>
       </div>
       <div id="adbox" hidden></div>
+      </div>
       <div id="adlist"></div>
       <button class="btn block more" id="admore" hidden>Load more</button>
     </div>
 
     <div id="p-audit" class="pnl">
-      <div class="search"><div class="field-wrap"><span class="ico" data-i="search"></span><input class="field" id="auq" placeholder="Slug, detail or author ID" autocomplete="off" autocapitalize="off" spellcheck="false"></div></div>
-      <div class="filters"><span class="sel"><button type="button" class="pick" id="auper" aria-label="Time range" aria-expanded="false">Any time</button><span class="ico" data-i="chev"></span></span></div>
+      <div class="phead" data-hero>
+      <div class="search pc"><div class="field-wrap"><span class="ico" data-i="search"></span><input class="field" id="auq" placeholder="Slug, detail or author ID" autocomplete="off" autocapitalize="off" spellcheck="false"></div></div>
+      <div class="filters keep"><span class="sel"><button type="button" class="pick" id="auper" aria-label="Time range" aria-expanded="false">Any time</button><span class="ico" data-i="chev"></span></span></div>
       <div id="aubox" hidden></div>
       <div class="filters" id="aukeys"></div>
+      </div>
       <div class="tl" id="aulist"></div>
       <button class="btn block more" id="aumore" hidden>Load more</button>
     </div>
@@ -12547,7 +12566,7 @@ html:has(.sheet-back){overflow:hidden}
       <!-- [2026-12-11 22:36 | votes-icon] changed: Community votes had the same green tick-person icon as Verify an account; it now has the people icon in violet -->
       <div class="card static">
         <div class="sec-head"><span class="tile sev-violet"><span class="ico" data-i="users"></span></span><div><div class="card-t">Community votes</div><div class="card-s">Votes that ended too close to call. You see the totals for each answer, never who answered. Approve gives the tick. Reject frees the address and the author waits 60 days.</div></div></div>
-        <div id="vtlist" class="recip"></div>
+        <div id="vtlist" class="capbox"></div>
       </div>
       <div class="card static">
         <div class="sec-head"><span class="tile sev-abuse"><span class="ico" data-i="bookmark"></span></span><div><div class="card-t">Reserved addresses</div><div class="card-s">Hold a slug so it shows as taken, even though no page uses it. Separate several with commas. Remove a reservation any time to free it. Invite holds one address for one username: that person signs in with it, publishes to the address and gets a verified tick. An invite nobody claims is cancelled after 90 days.</div></div></div>
@@ -12582,7 +12601,8 @@ html:has(.sheet-back){overflow:hidden}
       <div class="tools-copy">&copy; 2026 Essential Software</div>
       <!-- [2026-11-25 06:57 | admin-version] admin version label moved to the release date 25.11.2026 -->
       <!-- [2026-12-11 22:36 | admin-version] changed: admin version label moved to the release date 11.12.2026 (was 25.11.2026) -->
-      <div class="tools-copy tools-ver">v11.12.2026-release</div>
+      <!-- [2026-12-12 | admin-version] changed: admin version label moved to the release date 12.12.2026 (was 11.12.2026) -->
+      <div class="tools-copy tools-ver">v12.12.2026-release</div>
     </div>
   </main>
   <button type="button" class="fab fo" id="alfab" aria-label="Send a custom alert" hidden><span class="ico" data-i="bell"></span></button>
@@ -13063,6 +13083,10 @@ function showTab(t){
   if(t==='alerts'&&ME.role!=='super')t='reports';
   cur=t;
   TABS.forEach(function(n){$('p-'+n).classList.toggle('on',n===t)});
+  /* [2026-12-11 | sticky-header] changed: the title block (.hero) lives inside the header block of the tabs that have one, so it collapses with it */
+  var ph=$('p-'+t).querySelector('.phead[data-hero]'),hero=document.querySelector('.hero'),mn=document.querySelector('main');
+  if(ph){if(hero.parentNode!==ph)ph.insertBefore(hero,ph.firstChild)}else if(hero.parentNode!==mn)mn.insertBefore(hero,mn.firstChild);
+  [].forEach.call(document.querySelectorAll('.phead'),function(h){h._o=0;h.classList.remove('stuck');h.style.removeProperty('--o');h.style.removeProperty('--pc')});
   [].forEach.call(document.querySelectorAll('.tab'),function(b){if(b.getAttribute('data-t')===(t==='alerts'?'tools':t))b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')});
   $('pill').style.transform='translateX('+(TABS.indexOf(t==='alerts'?'tools':t)*100)+'%)';
   $('ttl').textContent=TITLES[t];$('bttl').textContent=TITLES[t];document.title=TITLES[t]+' - Bluebook Admin';
@@ -13076,6 +13100,21 @@ function showTab(t){
   if(t==='tools'){$('bkcard').style.display=ME.role==='super'?'':'none';$('rpcard').style.display=ME.role==='super'?'':'none';$('chcard').style.display=ME.role==='super'?'':'none';if(ME.role==='super')chLoad();lgLoad();if(fresh('lg'))lgWarm(true);resLoad();vtLoad();if(ME.role==='super')admLoad()}
   requestAnimationFrame(xHintAll)
 }
+/* [2026-12-11 | sticky-header] added: see .phead in the CSS. While a header block is pinned, its slide-up (--o, in px, between 0 and the height above its filter rows) moves with the distance scrolled: down hides it, up reveals it. A tall header (Reports) moves proportionally slower, 180px of it per full scroll-length at most, so the list under it keeps scrolling at its own pace and the header never gets in the way of someone reading the list. */
+(function(){var last=window.pageYOffset||0,tick=0;
+  function run(){tick=0;var y=window.pageYOffset||0,d=y-last;last=y;
+    [].forEach.call(document.querySelectorAll('.phead'),function(h){if(!h.offsetParent||h._lock)return;
+      var t=parseFloat(getComputedStyle(h).top)||0,r=h.getBoundingClientRect(),k=h.querySelector('.keep'),hc=k?Math.max(0,Math.round(k.getBoundingClientRect().top-r.top)):0,was=h.classList.contains('stuck'),st=r.top<=t+1,o=h._o||0;
+      h.classList.toggle('stuck',st);
+      o=(!st||!was||y<=0)?0:Math.min(hc,Math.max(0,o+d*(hc>180?180/hc:1)));
+      h._o=o;h.style.setProperty('--o',o+'px');h.style.setProperty('--pc',hc?String(Math.round((1-Math.pow(o/hc,2))*100)/100):'1')})}
+  window.addEventListener('scroll',function(){if(!tick)tick=requestAnimationFrame(run)},{passive:true});
+  document.addEventListener('focusin',function(e){var h=e.target.closest&&e.target.closest('.phead');
+    if(!h||!/^(INPUT|TEXTAREA)$/.test(e.target.tagName))return;
+    h._lock=1;h._o=0;h.classList.add('snap');h.style.setProperty('--o','0px');h.style.setProperty('--pc','1');setTimeout(function(){h.classList.remove('snap')},220)});
+  document.addEventListener('focusout',function(e){var h=e.target.closest&&e.target.closest('.phead');
+    if(h&&h._lock){h._lock=0;last=window.pageYOffset||0}})
+})();
 function goTab(t){showTab(t);navPush();window.scrollTo(0,0)}
 function tzInit(){
   var sel=$('tzsel');if(!sel)return;
@@ -13240,27 +13279,32 @@ function admRevoke(a){
 function vtLoad(){
   var r=$('vtlist');if(!r)return;if(!r.firstChild)skel(r,1,'row');
   return api('/admin/verification').then(function(o){
-    r.textContent='';r.classList.remove('none');
-    if(!o.ok){r.classList.add('err');r.textContent=errMsg(o,'Could not load the votes');return}
-    r.classList.remove('err');r.classList.remove('none');
+    r.textContent='';r.className='capbox';
+    if(!o.ok){r.className='err';r.textContent=errMsg(o,'Could not load the votes');return}
     var L=o.j.items||[];
-    if(!L.length){r.classList.add('none');r.textContent='No votes waiting.';return}
+    if(!L.length){r.className='none';r.textContent='No votes waiting.';return}
+    /* [2026-12-11 | votes-rows] changed: a vote is one compact row like the admins list (text left, the two actions on the right), the list sits in the same capped scrolling box (capbox) as Admins and the Overview lists, and the decision asks for its reason in the same sheet as every other action, not a browser prompt */
     L.forEach(function(x){
-      var row=el('div',null);
-      row.appendChild(el('b',null,'/'+x.slug+' - '+x.name));
-      row.appendChild(el('div','card-s','Author ID '+x.authorId+'. '+x.answered+' of '+x.asked+' answered. Yes and I know them '+x.counts[0]+', yes it looks right '+x.counts[1]+', not sure '+x.counts[2]+', no '+x.counts[3]+', pretending '+x.counts[4]+'.'));
-      ['approve','reject'].forEach(function(a){var b=el('button','btn block',a==='approve'?'Approve':'Reject');b.type='button';b.onclick=function(){vtAct(x.id,a)};row.appendChild(b)});
-      r.appendChild(row)
+      var c=x.counts,row=el('div','adm-row'),m=el('div','adm-main'),acts=el('div','adm-acts');
+      m.appendChild(el('b',null,'/'+x.slug+' - '+x.name));
+      m.appendChild(el('small',null,x.answered+' of '+x.asked+' answered - yes, know them '+c[0]+' - yes, looks right '+c[1]+' - not sure '+c[2]+' - no '+c[3]+' - pretending '+c[4]));
+      m.appendChild(el('small','aid',x.authorId));
+      acts.appendChild(btn('Approve','primary sm',function(){return vtAct(x,'approve')}));
+      acts.appendChild(btn('Reject','quiet sm',function(){return vtAct(x,'reject')}));
+      row.appendChild(m);row.appendChild(acts);r.appendChild(row)
     })
   },function(e){r.textContent='';netFail(e)})
 }
-function vtAct(id,a){
-  var why=prompt('Reason for the admin log');
-  if(!why||why.trim().length<3)return;
-  return api('/admin/verification',{method:'POST',body:{id:id,action:a,reason:why.trim()}}).then(function(o){
-    if(!o.ok){showErr(o,'Could not save');return}
-    msg(a==='approve'?'Verified':'Rejected','ok');vtLoad()
-  }).catch(function(e){netFail(e)})
+function vtAct(x,a){
+  var yes=a==='approve';
+  return ask({title:(yes?'Approve':'Reject')+' /'+x.slug+'?',text:yes?'They get /'+x.slug+' as a verified name and a tick, and the display name '+x.name+' is locked. They are told.':'They do not get the tick. They are told the vote did not go through and can ask again later.',ok:yes?'Approve':'Reject',fields:[{label:'Reason (for the admin log)',ph:'e.g. known author, looks genuine',max:200}]}).then(function(v){
+    if(!v)return;var why=reasonOf(v);if(!why)return;if(why.length<3){msg('Add a reason of a few words');return}
+    return api('/admin/verification',{method:'POST',body:{id:x.id,action:a,reason:why}}).then(function(o){
+      if(!o.ok){showErr(o,'Could not save the decision');return}
+      if(yes&&o.j.outcome!=='approved')msg('The address could not be given, so the vote was rejected','err');else msg(yes?'Verified':'Rejected','ok');
+      vtLoad()
+    })
+  })
 }
 function resLoad(){
   var r=$('resrecip');if(!r.firstChild)skel(r,1,'row');
