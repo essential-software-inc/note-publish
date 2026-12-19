@@ -4127,11 +4127,9 @@ async function handleUnpublishInner(env, request, slug, sys) {
   // slug is reclaimable immediately, so its likes go now or a new note at the
   // same slug would start life with someone else's likes (and the old author's
   // total would keep counting them).
-  await env.ADS_DB.batch([
-    env.ADS_DB.prepare('DELETE FROM likes WHERE slug = ?').bind(slug),
-    // ...and every liker's latest-tap clock for it, which would otherwise pile up unused.
-    env.ADS_DB.prepare("DELETE FROM action_clocks WHERE kind = 'like' AND item = ?").bind(slug)
-  ]);
+  // ...and every liker's latest-tap clock for it, which would otherwise pile up unused.
+  // [2026-12-19 | likes-slices] changed: in slices (see slugLikesSlices); only likes up to now go, so a new note at this address keeps the likes it gets from here on.
+  await slugLikesSlices(env, slug, now, LIKES_PURGE_CHUNKS_INLINE);
   await deleteCommentsForSlug(env, slug); // comments belong to the note too, for the same reason as its likes
   await softDeletePolls(env, slug, now); // polls keep their votes for the 30-day retention window (they only come back if the same poll is republished)
   await softDeleteTextboxes(env, slug, now); // same 30-day window for text box messages
@@ -4876,14 +4874,236 @@ async function handleUnsubscribe(env, request, authorParam) {
   return applySubscription(env, request, sub, authorSub, false);
 }
 
+// [2026-12-19 | subs-scale] Built for authors with millions of subscribers. It sets itself up (no SQL to run by hand) and every step falls back to the old behaviour until it is ready.
+// (1) subscriptions.rand_key: a random number given to each subscription when it is made. A verification vote reads the next 500 subscribers in rand_key order from a random starting point,
+//     through the index subs_author_randkey, instead of sorting every subscriber of the author with ORDER BY RANDOM(). Rows made before the column get their key from subsScaleStep (the cron, one
+//     slice per run); the index is built when that has finished and only then does pickVoters use the new query.
+// (2) author_stats.subs: a follower counter per author, kept by two triggers on subscriptions (every insert and delete, whichever code path made it). An author's counter row is created the first
+//     time someone subscribes to them after this deploy (counted once, in the same batch); an author without a row is counted the old way. The admin lists and the owner lookup read it.
+// Not gated by SCHEMA_MIGRATED: it is new, and a worker that already has that flag must still run it.
+const SUBS_KEY_MAX = 2147483647;
+const SUBS_KEY_DONE = 'subs-randkey-done';     // KV (ACCOUNTS): every row has a rand_key and the index exists
+const SUBS_KEY_CURSOR = 'subs-randkey-cursor'; // KV (ACCOUNTS): the last rowid the fill has covered
+const SUBS_FILL_CHUNK = 10000;                 // rows per UPDATE
+const SUBS_STEP_MS = 20000;                    // time one cron run spends on the fill
+const SUBS_PURGE_CHUNK = 5000;                 // subscriptions deleted per statement when an account is removed
+const SUBS_PURGE_CHUNKS_INLINE = 20;           // chunks the account purge does itself; the rest is queued as kind 'subs' (see handlePurge)
+const SUBS_PURGE_CHUNKS_RUN = 60;              // chunks one queue run does
+const SUBS_RANDKEY_INDEX_SQL = 'CREATE INDEX IF NOT EXISTS subs_author_randkey ON subscriptions (author_sub, rand_key, created_at)';
+const SUBS_SCALE_ERR = /no such (column|table)[^\n]*(rand_key|author_stats)|(rand_key|author_stats)[^\n]*no such (column|table)/i;
+let subsScalePromise = null, subsStatsOk = false, subsScaleFailAt = 0;
+function ensureSubsScale(env) {
+  if (!subsScalePromise) {
+    subsScalePromise = (async () => {
+      try { await env.ADS_DB.prepare('SELECT rand_key FROM subscriptions LIMIT 1').first(); }
+      catch (e) {
+        try { await env.ADS_DB.prepare('ALTER TABLE subscriptions ADD COLUMN rand_key INTEGER').run(); }
+        catch (e2) { await env.ADS_DB.prepare('SELECT rand_key FROM subscriptions LIMIT 1').first(); } // a concurrent start added it; if it is still missing this throws
+      }
+      await env.ADS_DB.batch([
+        env.ADS_DB.prepare('CREATE TABLE IF NOT EXISTS author_stats (author_sub TEXT PRIMARY KEY, subs INTEGER NOT NULL) WITHOUT ROWID'),
+        env.ADS_DB.prepare('CREATE TRIGGER IF NOT EXISTS subs_count_ins AFTER INSERT ON subscriptions BEGIN UPDATE author_stats SET subs = subs + 1 WHERE author_sub = NEW.author_sub; END'),
+        env.ADS_DB.prepare('CREATE TRIGGER IF NOT EXISTS subs_count_del AFTER DELETE ON subscriptions BEGIN UPDATE author_stats SET subs = CASE WHEN subs > 0 THEN subs - 1 ELSE 0 END WHERE author_sub = OLD.author_sub; END')
+      ]);
+      subsStatsOk = true;
+    })().catch((e) => { subsScalePromise = null; throw e; });
+  }
+  return subsScalePromise;
+}
+// An author's follower count as SQL: the counter when the author has one, otherwise counted the old way. col = the SQL for the author's sub. Plain count until ensureSubsScale has succeeded in this worker.
+function subsCountExpr(col) {
+  const plain = '(SELECT COUNT(*) FROM subscriptions xs WHERE xs.author_sub = ' + col + ')';
+  return subsStatsOk ? 'COALESCE((SELECT st.subs FROM author_stats st WHERE st.author_sub = ' + col + '), ' + plain + ')' : plain;
+}
+// The voters of a verification vote: up to max of the author's subscribers who have been subscribed since before cutoff, chosen at random. Fast path = the next rows in rand_key order from a random start
+// (wrapping round), which reads about max rows however many subscribers there are. One cost remains: subscribers newer than cutoff inside that stretch are read and skipped. Any doubt falls back to the old query.
+async function pickVoters(env, authorSub, cutoff, max) {
+  try {
+    if (await env.ACCOUNTS.get(SUBS_KEY_DONE)) {
+      const start = Math.floor(Math.random() * (SUBS_KEY_MAX + 1));
+      const pick = async (cmp, n) => ((await env.ADS_DB.prepare('SELECT subscriber_sub FROM subscriptions WHERE author_sub = ? AND rand_key ' + cmp + ' ? AND created_at <= ? AND subscriber_sub != ? ORDER BY rand_key LIMIT ?').bind(authorSub, start, cutoff, authorSub, n).all()).results || []);
+      let rows = await pick('>=', max);
+      if (rows.length < max) rows = rows.concat(await pick('<', max - rows.length));
+      if (rows.length >= Math.min(max, VERIF.MIN_SUBS)) return rows.map((x) => x.subscriber_sub); // fewer than the minimum may just be rows without a key: ask the old query
+    }
+  } catch (e) { console.log('voter pick (fast) failed, using the old query: ' + (e && e.message)); }
+  return ((await env.ADS_DB.prepare('SELECT subscriber_sub FROM subscriptions WHERE author_sub = ? AND created_at <= ? AND subscriber_sub != ? ORDER BY RANDOM() LIMIT ?').bind(authorSub, cutoff, authorSub, max).all()).results || []).map((x) => x.subscriber_sub);
+}
+// One cron run of the migration: gives the older subscriptions their rand_key (rowid slices, so it never rescans), then builds the index and sets the done flag. Safe to run twice at once or to stop anywhere.
+async function subsScaleStep(env) {
+  if (await env.ACCOUNTS.get(SUBS_KEY_DONE)) return { done: true };
+  const t0 = Date.now();
+  await ensureSubsScale(env);
+  let cursor = Number(await env.ACCOUNTS.get(SUBS_KEY_CURSOR)) || 0;
+  const max = ((await env.ADS_DB.prepare('SELECT MAX(rowid) AS m FROM subscriptions').first()) || {}).m || 0;
+  while (cursor < max && Date.now() - t0 < SUBS_STEP_MS) {
+    await env.ADS_DB.prepare('UPDATE subscriptions SET rand_key = (random() & ' + SUBS_KEY_MAX + ') WHERE rowid > ? AND rowid <= ? AND rand_key IS NULL').bind(cursor, cursor + SUBS_FILL_CHUNK).run();
+    cursor += SUBS_FILL_CHUNK;
+  }
+  if (cursor < max) { await env.ACCOUNTS.put(SUBS_KEY_CURSOR, String(cursor)); return { done: false, cursor, max }; }
+  // Covered everything. A row made by an older copy of the worker while this ran has no key: one more sweep if there is such a row.
+  if (await env.ADS_DB.prepare('SELECT 1 AS x FROM subscriptions WHERE rand_key IS NULL LIMIT 1').first()) { await env.ACCOUNTS.put(SUBS_KEY_CURSOR, '0'); return { done: false, cursor: 0, max }; }
+  await env.ADS_DB.prepare(SUBS_RANDKEY_INDEX_SQL).run();
+  await env.ACCOUNTS.put(SUBS_KEY_DONE, String(Date.now()));
+  return { done: true };
+}
+// [2026-12-19 | stats-seed] Counters for the authors that already have many followers, made ahead of time by the cron instead of by whoever subscribes to them first (that subscribe would count a million rows in one request).
+// One pass over the subscriptions in slices: SUBS_SEED_BATCH authors at a time in author order (a count per author), the cursor kept in KV; an author with SUBS_SEED_MIN followers or more and no counter gets one, counted
+// and created in ONE statement (the same one the subscribe uses), so a follower added meanwhile is never missed or counted twice. Smaller authors are still counted on their first new follower: that is a cheap read.
+// Safe to run twice at once or to stop anywhere; it does nothing once SUBS_SEED_DONE is set. budgetMs: how long one run may keep going (default SUBS_STEP_MS; at least one batch is always done).
+const SUBS_SEED_DONE = 'subs-seed-done', SUBS_SEED_CURSOR = 'subs-seed-cursor', SUBS_SEED_MIN = 10000, SUBS_SEED_BATCH = 500;
+const SUBS_SEED_SQL = 'INSERT OR IGNORE INTO author_stats (author_sub, subs) SELECT ?, (SELECT COUNT(*) FROM subscriptions WHERE author_sub = ?) WHERE NOT EXISTS (SELECT 1 FROM author_stats WHERE author_sub = ?)';
+async function subsSeedStep(env, budgetMs) {
+  if (await env.ACCOUNTS.get(SUBS_SEED_DONE)) return { done: true };
+  const t0 = Date.now(), limit = budgetMs === undefined ? SUBS_STEP_MS : budgetMs;
+  let seeded = 0, finished = false, cursor;
+  await ensureSubsScale(env);
+  cursor = (await env.ACCOUNTS.get(SUBS_SEED_CURSOR)) || '';
+  do {
+    const rows = ((await env.ADS_DB.prepare('SELECT author_sub, COUNT(*) AS n FROM subscriptions WHERE author_sub > ? GROUP BY author_sub ORDER BY author_sub LIMIT ' + SUBS_SEED_BATCH).bind(cursor).all()).results || []);
+    const big = rows.filter((x) => Number(x.n) >= SUBS_SEED_MIN);
+    if (big.length) await env.ADS_DB.batch(big.map((x) => env.ADS_DB.prepare(SUBS_SEED_SQL).bind(x.author_sub, x.author_sub, x.author_sub)));
+    seeded += big.length;
+    if (rows.length < SUBS_SEED_BATCH) { finished = true; break; }
+    cursor = rows[rows.length - 1].author_sub;
+  } while (Date.now() - t0 < limit);
+  if (!finished) { await env.ACCOUNTS.put(SUBS_SEED_CURSOR, cursor); return { done: false, cursor, seeded }; }
+  await env.ACCOUNTS.put(SUBS_SEED_DONE, String(Date.now()));
+  return { done: true, seeded };
+}
+// Removes the subscriptions that point AT an account (its followers) in slices, so an author with millions of followers never needs one giant DELETE. The counter row goes first so the
+// delete trigger has nothing to update. Returns true when finished; otherwise it queues the rest (kind 'subs', handled by handlePurge).
+async function subsPurgeAuthorSide(env, sub, maxChunks) {
+  try { await ensureSubsScale(env); await env.ADS_DB.prepare('DELETE FROM author_stats WHERE author_sub = ?').bind(sub).run(); } catch (e) { /* no counter table: the plain deletes below still work */ }
+  for (let i = 0; i < maxChunks; i++) {
+    const r = await env.ADS_DB.prepare('DELETE FROM subscriptions WHERE rowid IN (SELECT rowid FROM subscriptions WHERE author_sub = ? LIMIT ' + SUBS_PURGE_CHUNK + ')').bind(sub).run();
+    if (((r && r.meta && r.meta.changes) || 0) < SUBS_PURGE_CHUNK) {
+      try { await env.ADS_DB.prepare('DELETE FROM author_stats WHERE author_sub = ?').bind(sub).run(); } catch (e) { /* no counter table */ } // [2026-12-19 | stats-seed] the seed step may have made a counter for this account between two slices
+      return true;
+    }
+  }
+  await purgeEnqueue(env, 'subs', sub, Date.now());
+  return false;
+}
+// [2026-12-19 | likes-purge] The same for the likes on an account's notes (a popular author can have millions): removed in slices, the rest queued as kind 'likes' (see handlePurge). Likes the account GAVE go with ownRowsPurge
+// (see below). Returns true when finished.
+const LIKES_PURGE_CHUNK = 5000, LIKES_PURGE_CHUNKS_INLINE = 20, LIKES_PURGE_CHUNKS_RUN = 60, PURGE_RUN_SLICES = 150; // [2026-12-19 | slices-review] PURGE_RUN_SLICES: all queued sliced deletes together, per cron run (D1 calls count against the Worker's per-run limit)
+async function likesPurgeAuthorSide(env, sub, maxChunks) {
+  for (let i = 0; i < maxChunks; i++) {
+    const r = await env.ADS_DB.prepare('DELETE FROM likes WHERE rowid IN (SELECT rowid FROM likes WHERE author_sub = ? LIMIT ' + LIKES_PURGE_CHUNK + ')').bind(sub).run();
+    if (((r && r.meta && r.meta.changes) || 0) < LIKES_PURGE_CHUNK) return true;
+  }
+  await purgeEnqueue(env, 'likes', sub, Date.now());
+  return false;
+}
+// [2026-12-19 | likes-slices] The likes of ONE page, and every liker's latest-tap clock for it, removed in slices (a popular page can have millions of likes, and one statement for all of them could hit a D1 limit).
+// Rows newer than upTo (the moment the page was unpublished or purged) are left alone: they belong to whoever holds that address next, so a slice that runs later must not delete them.
+// A page's likes are found through idx_likes_slug. action_clocks has no index on (kind, item), so the sliced clock delete waits for clocksItemStep (the cron) to build one and to set CLOCKS_ITEM_KEY;
+// until then the clocks go with one statement, as they always have. What does not fit in one run is queued as kind 'slikes', id = upTo + ':' + slug (see handlePurgeRun). Never throws. Returns true when finished.
+const CLOCKS_ITEM_KEY = 'clocks-item-index-done'; // KV (ACCOUNTS)
+let clocksItemReady = false; // [2026-12-19 | slices-review] the answer is cached once it is yes, so unpublishing does not read KV every time
+async function clocksIndexReady(env) {
+  if (clocksItemReady) return true;
+  if (await env.ACCOUNTS.get(CLOCKS_ITEM_KEY)) clocksItemReady = true;
+  return clocksItemReady;
+}
+async function clocksItemStep(env) {
+  if (await clocksIndexReady(env)) return;
+  await env.ADS_DB.prepare('CREATE INDEX IF NOT EXISTS action_clocks_item ON action_clocks (kind, item)').run(); // a failure is logged by the cron and tried again in 15 minutes
+  await env.ACCOUNTS.put(CLOCKS_ITEM_KEY, String(Date.now()));
+  clocksItemReady = true;
+}
+async function slugLikesSlices(env, slug, upTo, maxChunks) {
+  try {
+    let done = false, left = maxChunks; // [2026-12-19 | slices-review] one allowance for the likes and the clocks together
+    while (left > 0 && !done) {
+      left--;
+      const r = await env.ADS_DB.prepare('DELETE FROM likes WHERE rowid IN (SELECT rowid FROM likes WHERE slug = ? AND created_at <= ? LIMIT ' + LIKES_PURGE_CHUNK + ')').bind(slug, upTo).run();
+      if (((r && r.meta && r.meta.changes) || 0) < LIKES_PURGE_CHUNK) done = true;
+    }
+    if (done) {
+      if (!(await clocksIndexReady(env))) {
+        await env.ADS_DB.prepare("DELETE FROM action_clocks WHERE kind = 'like' AND item = ? AND t <= ?").bind(slug, upTo).run();
+        return true;
+      }
+      while (left > 0) {
+        left--;
+        const r = await env.ADS_DB.prepare("DELETE FROM action_clocks WHERE rowid IN (SELECT rowid FROM action_clocks WHERE kind = 'like' AND item = ? AND t <= ? LIMIT " + LIKES_PURGE_CHUNK + ')').bind(slug, upTo).run();
+        if (((r && r.meta && r.meta.changes) || 0) < LIKES_PURGE_CHUNK) return true;
+      }
+    }
+  } catch (e) { console.log('page likes slices failed: ' + (e && e.message)); }
+  await purgeEnqueue(env, 'slikes', upTo + ':' + slug, Date.now());
+  return false;
+}
+// [2026-12-19 | slices-review] Other people's follow clocks pointing at a removed author: one row per follower, so a popular author has as many as followers. They used to go in the account batch as one statement,
+// and a statement too big for D1 would have rolled the whole batch back. Now: sliced through the (kind, item) index once clocksItemStep has built it; until then one statement of its own (not in the batch),
+// and a failure or leftovers are queued as kind 'sclocks' (id = the account), which a later run does sliced. Never throws. Returns true when finished.
+async function subClocksPurge(env, sub, maxChunks) {
+  try {
+    if (!(await clocksIndexReady(env))) {
+      await env.ADS_DB.prepare("DELETE FROM action_clocks WHERE kind = 'sub' AND item = ?").bind(sub).run();
+      return true;
+    }
+    for (let i = 0; i < maxChunks; i++) {
+      const r = await env.ADS_DB.prepare("DELETE FROM action_clocks WHERE rowid IN (SELECT rowid FROM action_clocks WHERE kind = 'sub' AND item = ? LIMIT " + LIKES_PURGE_CHUNK + ')').bind(sub).run();
+      if (((r && r.meta && r.meta.changes) || 0) < LIKES_PURGE_CHUNK) return true;
+    }
+  } catch (e) { console.log('follow clocks purge failed: ' + (e && e.message)); }
+  await purgeEnqueue(env, 'sclocks', sub, Date.now());
+  return false;
+}
+// [2026-12-19 | slices-review] A shared allowance of slices: takeSlices(budget, want) gives up to want and takes it off budget.n (no budget = the full want). One cron run has one budget for the queued rows AND the accounts it removes.
+function takeSlices(budget, want) {
+  if (!budget) return want;
+  const n = Math.max(0, Math.min(want, budget.n));
+  budget.n -= n;
+  return n;
+}
+// [2026-12-19 | slices-review] What an account itself made: the likes it gave, its own action clocks, the subscriptions it holds as a follower. One person's activity is usually small, but a heavy user could make one statement too big
+// for D1 (it sat in the account batch, and a failure there rolled the batch back). Rows are found through each table's primary key. Leftovers: kind 'own', id = the account. Never throws. Returns true when finished.
+const OWN_ROWS = [['likes', 'liker_sub'], ['action_clocks', 'sub'], ['subscriptions', 'subscriber_sub']];
+async function ownRowsPurge(env, sub, maxChunks) {
+  let left = maxChunks;
+  try {
+    for (const [tbl, col] of OWN_ROWS) {
+      for (;;) {
+        if (left <= 0) throw new Error('budget');
+        left--;
+        const r = await env.ADS_DB.prepare('DELETE FROM ' + tbl + ' WHERE rowid IN (SELECT rowid FROM ' + tbl + ' WHERE ' + col + ' = ? LIMIT ' + LIKES_PURGE_CHUNK + ')').bind(sub).run();
+        if (((r && r.meta && r.meta.changes) || 0) < LIKES_PURGE_CHUNK) break;
+      }
+    }
+    return true;
+  } catch (e) { if (!(e && e.message === 'budget')) console.log('own rows purge failed: ' + (e && e.message)); }
+  await purgeEnqueue(env, 'own', sub, Date.now());
+  return false;
+}
 async function applySubscription(env, request, sub, authorSub, want) {
   const t = actionTime(request);
-  const change = want
-    ? env.ADS_DB.prepare('INSERT OR IGNORE INTO subscriptions (subscriber_sub, author_sub, created_at) SELECT ?, ?, ? WHERE ' + CLOCK_IS)
-        .bind(sub, authorSub, Date.now(), sub, 'sub', authorSub, t)
-    : env.ADS_DB.prepare('DELETE FROM subscriptions WHERE subscriber_sub = ? AND author_sub = ? AND ' + CLOCK_IS)
-        .bind(sub, authorSub, sub, 'sub', authorSub, t);
-  await env.ADS_DB.batch([clockUpsert(env, sub, 'sub', authorSub, t), change]);
+  // [2026-12-19 | subs-scale] fast = the new subscription gets its rand_key and the author's counter is seeded first (see the subs-scale note above). plain = exactly the statements this used before.
+  const build = (fast) => [
+    clockUpsert(env, sub, 'sub', authorSub, t),
+    ...(want && fast ? [env.ADS_DB.prepare('INSERT OR IGNORE INTO author_stats (author_sub, subs) SELECT ?, (SELECT COUNT(*) FROM subscriptions WHERE author_sub = ?) WHERE NOT EXISTS (SELECT 1 FROM author_stats WHERE author_sub = ?)').bind(authorSub, authorSub, authorSub)] : []),
+    want
+      ? (fast
+        ? env.ADS_DB.prepare('INSERT OR IGNORE INTO subscriptions (subscriber_sub, author_sub, created_at, rand_key) SELECT ?, ?, ?, (random() & ' + SUBS_KEY_MAX + ') WHERE ' + CLOCK_IS)
+            .bind(sub, authorSub, Date.now(), sub, 'sub', authorSub, t)
+        : env.ADS_DB.prepare('INSERT OR IGNORE INTO subscriptions (subscriber_sub, author_sub, created_at) SELECT ?, ?, ? WHERE ' + CLOCK_IS)
+            .bind(sub, authorSub, Date.now(), sub, 'sub', authorSub, t))
+      : env.ADS_DB.prepare('DELETE FROM subscriptions WHERE subscriber_sub = ? AND author_sub = ? AND ' + CLOCK_IS)
+          .bind(sub, authorSub, sub, 'sub', authorSub, t)
+  ];
+  if (Date.now() - subsScaleFailAt < 5 * 60 * 1000) await env.ADS_DB.batch(build(false));
+  else {
+    try { await env.ADS_DB.batch(build(true)); }
+    catch (e) {
+      // The column or counter table is not there yet (first subscribe after a deploy): set them up, once, and repeat. If they cannot be set up, subscribing must still work: use the plain statements.
+      if (!SUBS_SCALE_ERR.test(String(e && e.message))) throw e;
+      try { await ensureSubsScale(env); await env.ADS_DB.batch(build(true)); }
+      catch (e2) { subsScaleFailAt = Date.now(); console.log('subscription scale setup failed, using the plain statements for 5 minutes: ' + (e2 && e2.message)); await env.ADS_DB.batch(build(false)); }
+    }
+  }
   const row = await env.ADS_DB.prepare('SELECT 1 AS x FROM subscriptions WHERE subscriber_sub = ? AND author_sub = ?').bind(sub, authorSub).first();
   return json({ ok: true, subscribed: !!row });
 }
@@ -6682,12 +6902,13 @@ async function purgeSlugRecord(env, slug, meta, cutoff) {
 async function handlePurgeRun(env) {
   const cutoff = Date.now() - SOFT_DELETE_RETENTION_MS;
   let purged = 0;
+  const bud = { n: PURGE_RUN_SLICES }; // [2026-12-19 | slices-review] one allowance for everything sliced in this run: queued rows and the accounts removed
 
   // The queue first: rows that are due. The row goes before the work, so a re-queue made by the work (the next hold alert) is kept.
   try {
     await ensurePurgeQueue(env);
     const { results: due } = await env.ADS_DB.prepare('SELECT kind, id FROM purge_queue WHERE due_at <= ? ORDER BY due_at LIMIT 100').bind(Date.now()).all();
-    let users = 0;
+    let users = 0; // a queued row that gets no share of bud stays queued untouched, first in line next time
     for (const row of (due || [])) {
       try {
         if (row.kind === 'user') {
@@ -6695,7 +6916,33 @@ async function handlePurgeRun(env) {
           users++;
           await env.ADS_DB.prepare("DELETE FROM purge_queue WHERE kind = 'user' AND id = ?").bind(row.id).run();
           const u = await getUser(env, row.id);
-          if (u && u.pendingDeletionAt && u.pendingDeletionAt < cutoff) { await purgeAccountData(env, row.id); purged++; }
+          if (u && u.pendingDeletionAt && u.pendingDeletionAt < cutoff) { await purgeAccountData(env, row.id, bud); purged++; }
+        } else if (row.kind === 'subs') { // [2026-12-19 | subs-scale] followers of a removed account that did not fit in one run
+          if (bud.n <= 0) continue;
+          const n = takeSlices(bud, SUBS_PURGE_CHUNKS_RUN);
+          await env.ADS_DB.prepare("DELETE FROM purge_queue WHERE kind = 'subs' AND id = ?").bind(row.id).run();
+          await subsPurgeAuthorSide(env, row.id, n);
+        } else if (row.kind === 'likes') { // [2026-12-19 | likes-purge] likes on a removed account's notes that did not fit in one run
+          if (bud.n <= 0) continue;
+          const n = takeSlices(bud, LIKES_PURGE_CHUNKS_RUN);
+          await env.ADS_DB.prepare("DELETE FROM purge_queue WHERE kind = 'likes' AND id = ?").bind(row.id).run();
+          await likesPurgeAuthorSide(env, row.id, n);
+        } else if (row.kind === 'slikes') { // [2026-12-19 | likes-slices] likes and clocks of one page that did not fit in one run; id = upTo + ':' + slug
+          if (bud.n <= 0) continue;
+          const n = takeSlices(bud, LIKES_PURGE_CHUNKS_RUN);
+          await env.ADS_DB.prepare("DELETE FROM purge_queue WHERE kind = 'slikes' AND id = ?").bind(row.id).run();
+          const sep = String(row.id).indexOf(':'), upTo = Number(String(row.id).slice(0, sep)), pg = String(row.id).slice(sep + 1);
+          if (sep > 0 && upTo > 0 && SLUG_RE.test(pg)) await slugLikesSlices(env, pg, upTo, n);
+        } else if (row.kind === 'own') { // [2026-12-19 | slices-review] what a removed account itself made, that did not fit in one run
+          if (bud.n <= 0) continue;
+          const n = takeSlices(bud, LIKES_PURGE_CHUNKS_RUN);
+          await env.ADS_DB.prepare("DELETE FROM purge_queue WHERE kind = 'own' AND id = ?").bind(row.id).run();
+          await ownRowsPurge(env, row.id, n);
+        } else if (row.kind === 'sclocks') { // [2026-12-19 | slices-review] follow clocks pointing at a removed account that did not fit in one run
+          if (bud.n <= 0) continue;
+          const n = takeSlices(bud, LIKES_PURGE_CHUNKS_RUN);
+          await env.ADS_DB.prepare("DELETE FROM purge_queue WHERE kind = 'sclocks' AND id = ?").bind(row.id).run();
+          await subClocksPurge(env, row.id, n);
         } else if (row.kind === 'slug') {
           await env.ADS_DB.prepare("DELETE FROM purge_queue WHERE kind = 'slug' AND id = ?").bind(row.id).run();
           const meta = await getMeta(env, row.id);
@@ -6774,7 +7021,7 @@ async function handlePurgeRun(env) {
       try { user = JSON.parse(raw); } catch (e) { continue; }
       if (!user.pendingDeletionAt || user.pendingDeletionAt >= cutoff) continue;
       const sub = key.name.slice('user:'.length);
-      await purgeAccountData(env, sub);
+      await purgeAccountData(env, sub, bud);
       purged++;
     }
     acctCursor = page.list_complete ? undefined : page.cursor;
@@ -6855,7 +7102,7 @@ async function handleDeleteAccount(env, request) {
 // just because the owner's account is gone). Called only from the purge
 // job below, once an account's grace period (see handleDeleteAccount)
 // has elapsed.
-async function purgeAccountData(env, sub) {
+async function purgeAccountData(env, sub, budget) { // [2026-12-19 | slices-review] budget: the cron run's shared slice allowance (see takeSlices); without one each step gets its usual inline share
   await deleteCommentsForAccount(env, sub);
   try { await ensurePayments(env); await env.ADS_DB.prepare('DELETE FROM pay_accounts WHERE sub = ?').bind(sub).run(); } catch (e) { /* the Stripe account itself stays with its owner; only the link to it goes */ }
   const prefix = 'owner:' + sub + ':';
@@ -6877,10 +7124,7 @@ async function purgeAccountData(env, sub) {
         }
         meta.deletedAt = now;
         await putMeta(env, slug, meta);
-        await env.ADS_DB.batch([
-          env.ADS_DB.prepare('DELETE FROM likes WHERE slug = ?').bind(slug),
-          env.ADS_DB.prepare("DELETE FROM action_clocks WHERE kind = 'like' AND item = ?").bind(slug)
-        ]);
+        await slugLikesSlices(env, slug, now, takeSlices(budget, LIKES_PURGE_CHUNKS_INLINE)); // [2026-12-19 | likes-slices] in slices, the rest queued
         await deleteCommentsForSlug(env, slug);
         await softDeletePolls(env, slug, now);
         await softDeleteTextboxes(env, slug, now);
@@ -6931,16 +7175,16 @@ async function purgeAccountData(env, sub) {
   await ensurePresence(env); // the batch below deletes from presence, so the table must exist
   await presenceForget(env, 'u:' + sub); // [2026-12-08 | scale] a buffered touch must not bring the row back
   await ensureChartOptin(env); // [2026-12-08 01:34 | charts-optin]
+  await subsPurgeAuthorSide(env, sub, takeSlices(budget, SUBS_PURGE_CHUNKS_INLINE)); // [2026-12-19 | subs-scale] the rest, if there are very many followers, is queued
+  await likesPurgeAuthorSide(env, sub, takeSlices(budget, LIKES_PURGE_CHUNKS_INLINE)); // [2026-12-19 | likes-purge] likewise for the likes on its notes
+  await subClocksPurge(env, sub, takeSlices(budget, LIKES_PURGE_CHUNKS_INLINE)); //
+  await ownRowsPurge(env, sub, takeSlices(budget, LIKES_PURGE_CHUNKS_INLINE)); // [2026-12-19 | slices-review] and what the account itself made [2026-12-19 | slices-review] and the follow clocks pointing at it
   await env.ADS_DB.batch([
     env.ADS_DB.prepare('DELETE FROM chart_optin WHERE sub = ?').bind(sub),
     env.ADS_DB.prepare('DELETE FROM presence WHERE id = ?').bind('u:' + sub),
-    env.ADS_DB.prepare('DELETE FROM subscriptions WHERE subscriber_sub = ? OR author_sub = ?').bind(sub, sub),
     env.ADS_DB.prepare('DELETE FROM story_seen WHERE subscriber_sub = ?').bind(sub),
-    // Likes this account gave, and any still attached to its notes.
-    env.ADS_DB.prepare('DELETE FROM likes WHERE liker_sub = ? OR author_sub = ?').bind(sub, sub),
-    env.ADS_DB.prepare('DELETE FROM action_clocks WHERE sub = ?').bind(sub),
-    // Other people's follow clocks pointing at this (now gone) author.
-    env.ADS_DB.prepare("DELETE FROM action_clocks WHERE kind = 'sub' AND item = ?").bind(sub),
+    // [2026-12-19 | slices-review] The subscriptions this account held, the likes it gave and its own action clocks are removed in slices just above (ownRowsPurge); the followers, the likes on its notes and the follow clocks pointing at it likewise.
+    // [2026-12-19 | slices-review] Other people's follow clocks pointing at this (now gone) author: removed in slices just above (subClocksPurge), no longer in this batch.
     env.ADS_DB.prepare('DELETE FROM authors WHERE sub = ?').bind(sub),
     // Ads (and their unique-viewer rows) this account ran, plus its view-credit
     // ledger (unspent balance included).
@@ -9309,7 +9553,7 @@ async function handleVerifyRequest(env, request) {
   const undo = async () => { await env.ADS_DB.prepare('DELETE FROM verif_requests WHERE id = ?').bind(id).run(); await env.ADS_DB.prepare('DELETE FROM verif_ballots WHERE req_id = ?').bind(id).run(); };
   const hold = ownLive ? { meta: { changes: 1 } } : await env.ADS_DB.prepare('INSERT OR IGNORE INTO reserved_slugs (slug, reserved_at, reserved_by, note) VALUES (?, ?, ?, ?)').bind(slug, now, 'community:' + id, 'Community vote').run(); // a live page of their own already holds the address, and a plain hold would block their updates
   if (!hold.meta || !hold.meta.changes) { await undo(); return textError(409, 'That address is taken. Try another.'); }
-  const voters = ((await env.ADS_DB.prepare('SELECT subscriber_sub FROM subscriptions WHERE author_sub = ? AND created_at <= ? AND subscriber_sub != ? ORDER BY RANDOM() LIMIT ?').bind(sub, now - VERIF.VOTER_MIN_DAYS * 86400000, sub, VERIF.MAX_ASKED).all()).results || []).map((x) => x.subscriber_sub);
+  const voters = await pickVoters(env, sub, now - VERIF.VOTER_MIN_DAYS * 86400000, VERIF.MAX_ASKED); // [2026-12-19 | subs-scale] reads about MAX_ASKED rows instead of every subscriber
   if (voters.length < VERIF.MIN_SUBS) { await undo(); await verifRelease(env, { id, slug }); return textError(409, 'You do not have enough subscribers right now.'); }
   for (let i = 0; i < voters.length; i += 100) await env.ADS_DB.batch(voters.slice(i, i + 100).map((v) => env.ADS_DB.prepare('INSERT OR IGNORE INTO verif_ballots (req_id, voter_sub) VALUES (?, ?)').bind(id, v)));
   await env.ADS_DB.prepare('UPDATE verif_requests SET asked = ? WHERE id = ?').bind(voters.length, id).run();
@@ -9743,7 +9987,7 @@ async function handleAdminOwner(env, request, url) {
     env.ADS_DB.prepare('SELECT COUNT(*) AS n FROM ads WHERE owner_sub = ?').bind(sub).first(),
     getCreditBalance(env, sub),
     // Same tables handleSubscriberCount reads for the owner's own Account sheet.
-    env.ADS_DB.prepare('SELECT COUNT(*) AS n FROM subscriptions WHERE author_sub = ?').bind(sub).first(),
+    env.ADS_DB.prepare(subsStatsOk ? 'SELECT COALESCE((SELECT subs FROM author_stats WHERE author_sub = ?1), (SELECT COUNT(*) FROM subscriptions WHERE author_sub = ?1)) AS n' : 'SELECT COUNT(*) AS n FROM subscriptions WHERE author_sub = ?1').bind(sub).first(), // [2026-12-19 | subs-scale]
     env.ADS_DB.prepare('SELECT slug, COUNT(*) AS n FROM likes WHERE author_sub = ? GROUP BY slug').bind(sub).all(),
     env.ADS_DB.prepare('SELECT delta, reason, slug, created_at FROM view_credits_ledger WHERE owner_sub = ? ORDER BY created_at DESC LIMIT 20').bind(sub).all(),
     env.ACCOUNTS.get('syncmeta:' + sub),
@@ -10451,7 +10695,7 @@ async function caRecipientPage(env, sql, bind, count, body) {
   const keyExpr = cs ? cs.expr : 'a.created_at', asc = !!(cs && cs.asc);
   const res = await env.ADS_DB.prepare(
     'SELECT a.sub, a.author_id, a.created_at, p.last_seen, (SELECT COUNT(*) FROM published_notes n WHERE n.author_sub = a.sub) AS notes, ' +
-    '(SELECT COUNT(*) FROM subscriptions sb WHERE sb.author_sub = a.sub) AS subs, ' +
+    subsCountExpr('a.sub') + ' AS subs, ' +
       '(SELECT COUNT(*) FROM subscriptions fg WHERE fg.subscriber_sub = a.sub) AS following, ' +
       '(SELECT COUNT(*) FROM likes lk WHERE lk.author_sub = a.sub) AS likes, ' +
       '(SELECT COUNT(*) FROM comments cm JOIN published_notes cn ON cn.slug = cm.slug WHERE cn.author_sub = a.sub) AS comments' +
@@ -11590,11 +11834,12 @@ function adminCountSort(sort, col, slugCol) {
   const s = ADMIN_COUNT_SORTS[sort];
   if (s.t === 'likes') return { col: s.col, asc: s.asc, expr: '(SELECT COUNT(*) FROM likes ct WHERE ct.' + (slugCol ? 'slug = ' + slugCol : 'author_sub = ' + col) + ')' };
   if (s.t === 'comments') return { col: s.col, asc: s.asc, expr: slugCol ? '(SELECT COUNT(*) FROM comments ct WHERE ct.slug = ' + slugCol + ')' : '(SELECT COUNT(*) FROM comments ct JOIN published_notes cp ON cp.slug = ct.slug WHERE cp.author_sub = ' + col + ')' };
+  if (s.t === 'subscriptions' && !s.by) return { col: s.col, asc: s.asc, expr: subsCountExpr(col) }; // [2026-12-19 | subs-scale] the follower counter where there is one
   return { col: s.col, asc: s.asc, expr: '(SELECT COUNT(*) FROM ' + s.t + ' ct WHERE ct.' + (s.by || 'author_sub') + ' = ' + col + ')' };
 }
 // An account's follower and note counts, as extra columns for lists whose rows belong to an account (col).
 function adminAuthorCols(col) {
-  return '(SELECT COUNT(*) FROM subscriptions xs WHERE xs.author_sub = ' + col + ') AS author_subs, ' +
+  return subsCountExpr(col) + ' AS author_subs, ' +
     '(SELECT COUNT(*) FROM subscriptions xf WHERE xf.subscriber_sub = ' + col + ') AS author_following, ' +
     '(SELECT COUNT(*) FROM published_notes xn WHERE xn.author_sub = ' + col + ') AS author_notes';
 }
@@ -11648,7 +11893,7 @@ async function handleAdminUsers(env, request, url) {
   const stmts = [
     env.ADS_DB.prepare(
       'SELECT a.sub, a.author_id, a.created_at, p.last_seen, (SELECT COUNT(*) FROM published_notes n WHERE n.author_sub = a.sub) AS notes, ' +
-      '(SELECT COUNT(*) FROM subscriptions sb WHERE sb.author_sub = a.sub) AS subs, ' +
+      subsCountExpr('a.sub') + ' AS subs, ' +
       '(SELECT COUNT(*) FROM subscriptions fg WHERE fg.subscriber_sub = a.sub) AS following, ' +
       '(SELECT COUNT(*) FROM likes lk WHERE lk.author_sub = a.sub) AS likes, ' +
       '(SELECT COUNT(*) FROM comments cm JOIN published_notes cn ON cn.slug = cm.slug WHERE cn.author_sub = a.sub) AS comments' +
@@ -18236,6 +18481,13 @@ export default {
         await auditBy(env, request, 'comments-index', null, ms + ' ms');
         return json({ ok: true, ms });
       }
+      if (method === 'POST' && pathname === '/admin/subs-scale') { // [2026-12-19 | subs-scale] progress of the migration (it also runs from the cron by itself); runs one step
+        const auth = await adminAuthOk(env, request);
+        if (auth === 'limited') return textError(429, 'too many failed attempts, try again in 5 minutes');
+        if (auth !== 'ok') return textError(403, 'invalid admin token');
+        if (!isSuperAdmin(request)) return textError(403, 'super admin only');
+        return json({ randKey: await subsScaleStep(env), counters: await subsSeedStep(env, 0) }); // [2026-12-19 | stats-seed] progress of both steps; each runs one step
+      }
       if (method === 'POST' && pathname === '/admin/purge') {
         const auth = await adminAuthOk(env, request);
         if (auth === 'limited') return textError(429, 'too many failed attempts, try again in 5 minutes');
@@ -18247,6 +18499,7 @@ export default {
         return json({ ok: true, purged });
       }
       if (pathname.startsWith('/admin/')) { try { await ensureComments(env); } catch (e) { console.log('comments tables: ' + (e && e.message)); } } // the admin lists sort and count by them
+      if (pathname.startsWith('/admin/')) { try { await ensureSubsScale(env); } catch (e) { console.log('subscription counters: ' + (e && e.message)); } } // [2026-12-19 | subs-scale] the follower counters the admin lists read
       if (method === 'GET' && pathname === '/admin') return handleAdminPage();
       if (method === 'GET' && pathname === '/admin/me') return handleAdminMe(env, request);
       if (method === 'GET' && pathname === '/admin/backup') return handleAdminBackup(env, request, url);
@@ -18322,6 +18575,9 @@ export default {
     ctx.waitUntil(handlePurge(env));
     ctx.waitUntil(alertJobsContinue(env)); // [2026-12-08 | scale] finishes a broadcast alert that is too big for one run
     ctx.waitUntil(verifSweep(env).catch((e) => console.log('verify sweep: ' + (e && e.message)))); // [2026-12-03 12:33 | community-verify]
+    ctx.waitUntil(subsSeedStep(env).catch((e) => console.log('subscription counter seed step: ' + (e && e.message)))); // [2026-12-19 | stats-seed] counters for authors with many followers; one KV read once it is done
+    ctx.waitUntil(subsScaleStep(env).catch((e) => console.log('subscription scale step: ' + (e && e.message)))); // [2026-12-19 | subs-scale] fills rand_key in slices, then builds its index; one KV read once it is done
+    ctx.waitUntil(clocksItemStep(env).catch((e) => console.log('clocks index step: ' + (e && e.message)))); // [2026-12-19 | likes-slices] builds the (kind, item) index on action_clocks once; one KV read after that
     if (hourly) {
       ctx.waitUntil(teamsPurgeExpired(env));
       ctx.waitUntil(pruneAll(env));
